@@ -13,8 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from litellm.integrations.custom_logger import CustomLogger
-
-from qp_capsule import Capsule, CapsuleType, Capsules, ToolCall
+from qp_capsule import Capsule, Capsules, CapsuleType, ToolCall
 
 if TYPE_CHECKING:
     from litellm import ModelResponse

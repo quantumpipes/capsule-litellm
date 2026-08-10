@@ -14,14 +14,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from capsule_litellm.callback import (
+    _RESULT_TRUNCATE,
     CapsuleLogger,
     _duration_ms,
     _extract_request,
     _hash_messages,
     _parse_response,
-    _RESULT_TRUNCATE,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
