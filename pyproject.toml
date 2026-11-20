@@ -25,7 +25,8 @@ classifiers = [
 ]
 dependencies = [
     "qp-capsule>=1.0.0",
-    "litellm>=1.0.0",
+    # 1.107.0 was a compromised release (2026-10-21): it shipped a credential stealer.
+    "litellm>=1.0.0,!=1.107.0",
 ]
 
 [project.optional-dependencies]
