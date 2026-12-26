@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RESULT_TRUNCATE = 2000
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"(?i)\b(sk-[A-Za-z0-9_\-]{8,})\b"),
+    re.compile(r"(?i)\b(api[_-]?key\s*[:=]\s*[\"']?)[^\"'\s,;]{6,}"),
+    re.compile(r"(?i)\b(x-api-key\s*[:=]\s*[\"']?)[^\"'\s,;]{6,}"),
+    re.compile(r"(?i)\b(authorization\s*[:=]\s*[\"']?)[^\"'\s,;]{6,}"),
+    re.compile(r"(?i)\b(AIza[0-9A-Za-z_\-]{20,})\b"),
+    re.compile(r"(?i)\b(gh[pousr]_[A-Za-z0-9]{20,})\b"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Scrub likely API keys and bearer tokens from logged previews or errors."""
+    redacted = text
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups == 1:
+            if pattern.pattern.endswith(r"\b") and ("sk-" in pattern.pattern or "AIza" in pattern.pattern or "gh[" in pattern.pattern):
+                redacted = pattern.sub("[REDACTED]", redacted)
+            else:
+                redacted = pattern.sub(r"\1[REDACTED]", redacted)
+        else:
+            redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
 
 
 class CapsuleLogger(CustomLogger):
@@ -54,6 +78,7 @@ class CapsuleLogger(CustomLogger):
         capsule_type: CapsuleType = CapsuleType.CHAT,
         *,
         swallow_errors: bool = True,
+        store_raw_prompts: bool = False,
     ):
         # Surface storage/config errors at startup at least once. ``Capsules()``
         # raises if the storage backend cannot be initialised (missing extra,
@@ -64,7 +89,22 @@ class CapsuleLogger(CustomLogger):
         self._domain = domain
         self._capsule_type = capsule_type
         self._swallow = swallow_errors
+        self._store_raw_prompts = store_raw_prompts
+        self._pending_tasks: set[asyncio.Task[Any]] = set()
         super().__init__()
+
+    async def aclose(self) -> None:
+        """Await all pending background persistence tasks scheduled from sync hooks."""
+        if not self._pending_tasks:
+            return
+        tasks = tuple(self._pending_tasks)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                if self._swallow:
+                    logger.error("capsule-litellm: background task failed", exc_info=result)
+                else:
+                    raise result
 
     # --- Sync callbacks ---
 
@@ -169,8 +209,11 @@ class CapsuleLogger(CustomLogger):
 
             if loop is not None and loop.is_running():
                 # Inside a running loop (e.g. LiteLLM invoked the sync hook from
-                # async code): schedule without blocking the loop.
-                loop.create_task(coro)
+                # async code): retain a strong task reference so GC cannot drop
+                # the task before persistence completes.
+                task = loop.create_task(coro)
+                self._pending_tasks.add(task)
+                task.add_done_callback(self._on_task_done)
             else:
                 asyncio.run(coro)
         except Exception:
@@ -178,6 +221,15 @@ class CapsuleLogger(CustomLogger):
                 logger.exception("capsule-litellm: failed to record capsule")
             else:
                 raise
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        """Release completed task references and surface background failures."""
+        self._pending_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("capsule-litellm: background capsule write failed", exc_info=exc)
 
     def _build(
         self,
@@ -192,12 +244,29 @@ class CapsuleLogger(CustomLogger):
         model: str = kwargs.get("model", "unknown")
         call_type: str = kwargs.get("call_type", "completion")
 
-        request = _extract_request(messages)
+        raw_request = _extract_request(messages)
         prompt_hash = _hash_messages(messages)
         duration_ms = _duration_ms(start_time, end_time)
 
         result_text, tokens_in, tokens_out, error_msg = _parse_response(
             response_obj, success
+        )
+        if error_msg is not None:
+            error_msg = _redact_secrets(error_msg)
+        if self._store_raw_prompts:
+            request = raw_request
+        elif raw_request:
+            request = f"[redacted sha3:{prompt_hash[:16]} len:{len(raw_request)}]"
+        else:
+            request = ""
+        stored_result = (
+            result_text[:_RESULT_TRUNCATE]
+            if (result_text and self._store_raw_prompts)
+            else (
+                f"[redacted len:{len(result_text)}]"
+                if result_text
+                else None
+            )
         )
 
         capsule = Capsule(type=self._capsule_type, domain=self._domain)
@@ -230,7 +299,7 @@ class CapsuleLogger(CustomLogger):
             ToolCall(
                 tool=f"litellm.{call_type}",
                 arguments={"model": model, "message_count": len(messages)},
-                result=result_text[:_RESULT_TRUNCATE] if result_text else None,
+                result=stored_result,
                 success=success,
                 duration_ms=duration_ms,
                 error=error_msg,
@@ -244,7 +313,7 @@ class CapsuleLogger(CustomLogger):
 
         # Outcome
         capsule.outcome.status = "success" if success else "failure"
-        capsule.outcome.result = result_text[:_RESULT_TRUNCATE] if result_text else None
+        capsule.outcome.result = stored_result
         capsule.outcome.summary = f"{'Completed' if success else 'Failed'}: {model}"
         capsule.outcome.error = error_msg
         capsule.outcome.metrics = {

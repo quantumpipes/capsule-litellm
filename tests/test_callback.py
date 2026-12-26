@@ -275,7 +275,9 @@ class TestCapsuleLogger:
         return chain.captured[0]
 
     def test_success_creates_capsule(self, mock_capsules, chain):
-        logger = CapsuleLogger(capsules=mock_capsules, agent_id="test-agent")
+        logger = CapsuleLogger(
+            capsules=mock_capsules, agent_id="test-agent", store_raw_prompts=True
+        )
 
         start = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
         end = start + timedelta(seconds=2)
@@ -298,6 +300,33 @@ class TestCapsuleLogger:
         assert capsule.execution.tool_calls[0].success is True
         assert capsule.outcome.status == "success"
         assert capsule.outcome.error is None
+
+    def test_default_redacts_prompts_and_results(self, mock_capsules, chain):
+        logger = CapsuleLogger(capsules=mock_capsules, agent_id="test-agent")
+        start = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+        logger.log_success_event(
+            _make_kwargs(messages=[{"role": "user", "content": "secret-patient-ssn"}]),
+            _make_response(content="private-diagnosis"),
+            start,
+            start,
+        )
+        capsule = self._only(chain)
+        assert "secret-patient-ssn" not in capsule.trigger.request
+        assert capsule.trigger.request.startswith("[redacted sha3:")
+        assert len(capsule.reasoning.prompt_hash) == 64
+        assert "private-diagnosis" not in capsule.outcome.result
+        assert "private-diagnosis" not in capsule.execution.tool_calls[0].result
+
+    def test_error_redacts_api_keys_and_bearer_tokens(self, mock_capsules, chain):
+        logger = CapsuleLogger(capsules=mock_capsules)
+        start = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+        err = Exception("401 failed with Bearer eyJhbGciOiJIUzI1NiJ9.secret and sk-proj1234567890abcdef")
+        logger.log_failure_event(_make_kwargs(), err, start, start)
+        capsule = self._only(chain)
+        assert "eyJhbGciOiJIUzI1NiJ9" not in capsule.outcome.error
+        assert "sk-proj1234567890abcdef" not in capsule.outcome.error
+        assert "[REDACTED]" in capsule.outcome.error
+        assert capsule.execution.tool_calls[0].error == capsule.outcome.error
 
     def test_failure_creates_capsule(self, mock_capsules, chain):
         logger = CapsuleLogger(capsules=mock_capsules)
@@ -368,7 +397,7 @@ class TestCapsuleLogger:
 
     def test_result_truncation(self, mock_capsules, chain):
         long_content = "x" * (_RESULT_TRUNCATE + 500)
-        logger = CapsuleLogger(capsules=mock_capsules)
+        logger = CapsuleLogger(capsules=mock_capsules, store_raw_prompts=True)
 
         resp = _make_response(content=long_content)
         start = datetime(2026, 3, 1, tzinfo=UTC)
@@ -461,8 +490,10 @@ class TestCapsuleLogger:
         start = datetime(2026, 3, 1, tzinfo=UTC)
 
         logger.log_success_event(_make_kwargs(), _make_response(), start, start)
-        # Let the scheduled task run.
-        await asyncio.sleep(0)
+        assert len(logger._pending_tasks) == 1
+        # Await strong-referenced background task via aclose().
+        await logger.aclose()
+        assert len(logger._pending_tasks) == 0
         assert len(chain.captured) == 1
 
     def test_token_metrics(self, mock_capsules, chain):
